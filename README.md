@@ -6,7 +6,7 @@ CrashGuardian is an open-source, ultra-lightweight (~709 KB) Windows RAM and pro
 
 - **Silent System Tray Launch:** Double-clicking `crash_guardian.exe` starts directly in the Windows system tray with no console window and a built-in single-instance guard.
 - **Live RAM Monitoring:** Polls physical memory every 2 seconds, tracks the top 5 memory-consuming processes, and displays live usage in the tray tooltip and menu (`Pause` / `Resume` / `Exit`).
-- **Native Alerts (Rate-Limited):** Sends Windows tray notifications when configured RAM thresholds are crossed (limited to one alert per minute).
+- **Quiet, Sustained Alerts:** By default, warnings require five consecutive high-memory polls (about 10 seconds); while pressure persists, they repeat no more than once every 10 minutes. A recovery to at least 5% below the warning threshold rearms warnings. Critical alerts are immediate, as are warnings when monitoring stalls for over 4 seconds. Warning alerts use a quiet icon and no sound. Default thresholds are 90% (warning) and 95% (critical).
 - **One-Click Safe Trimming (`Verify -> Approve -> Execute`):** Click a RAM warning notification or choose **Trim Top Safe Process...** from the tray menu to open a native Yes/No dialog. Before acting, CrashGuardian revalidates the PID, process name, and protection status, then requests a safe working-set trim (`SetProcessWorkingSetSize`).
 - **Protected by Default:** Uses a case-insensitive whitelist and always protects critical Windows system processes (such as `explorer.exe`, `System`, `svchost.exe`, `MsMpEng.exe`, and `Memory Compression`) even if omitted from custom config.
 - **Zero Process-Kill APIs:** Never terminates or force-closes any process.

@@ -14,23 +14,23 @@ use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindo
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, HMENU, IDI_APPLICATION, IDYES, LoadIconW, MB_DEFBUTTON2,
     MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
     MB_YESNO, MF_GRAYED, MF_STRING, MSG, MessageBoxW, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOW, SetForegroundWindow,
+    ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::config::Config;
 use crate::monitor::{MemorySnapshot, Monitor};
-use crate::safety::{AlertLevel, evaluate_threshold, is_protected};
+use crate::safety::{AlertLevel, AlertTracker, evaluate_threshold, is_protected};
 
 const ICON_ID: u32 = 1;
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
@@ -42,6 +42,7 @@ const COMMAND_TRIM_SAFE: usize = 1003;
 struct SafeProcessCandidate {
     pid: u32,
     name: String,
+    start_time: u64,
     memory_mb: f64,
 }
 
@@ -51,6 +52,8 @@ static MENU_ERROR: AtomicBool = AtomicBool::new(false);
 static RAM_USAGE_BITS: AtomicU32 = AtomicU32::new(0);
 static USED_RAM_MB: AtomicU64 = AtomicU64::new(0);
 static TOTAL_RAM_MB: AtomicU64 = AtomicU64::new(0);
+static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
+static CURRENT_TOOLTIP: Mutex<String> = Mutex::new(String::new());
 static LATEST_SAFE_PROCESS: Mutex<Option<SafeProcessCandidate>> = Mutex::new(None);
 static LATEST_WARNING_PROCESS: Mutex<Option<SafeProcessCandidate>> = Mutex::new(None);
 
@@ -107,7 +110,8 @@ pub fn run(config: Config, monitor: &mut Monitor, keep_console: bool) -> Result<
         );
     }
 
-    let mut last_notification = None;
+    let mut alert_tracker = AlertTracker::default();
+    let mut last_poll_started = None;
     let mut next_poll = Instant::now();
     let mut latest_usage = 0.0;
     let mut previous_pause_state = false;
@@ -125,6 +129,8 @@ pub fn run(config: Config, monitor: &mut Monitor, keep_console: bool) -> Result<
             let paused = PAUSED.load(Ordering::Relaxed);
             if paused != previous_pause_state {
                 tray.update_tooltip(latest_usage, paused)?;
+                alert_tracker.reset_poll_streak();
+                last_poll_started = None;
                 if console_visible {
                     println!("Monitoring {}.", if paused { "paused" } else { "resumed" });
                 }
@@ -136,13 +142,21 @@ pub fn run(config: Config, monitor: &mut Monitor, keep_console: bool) -> Result<
 
             if !paused && Instant::now() >= next_poll {
                 let started = Instant::now();
+                let poll_stalled = last_poll_started
+                    .map(|last: Instant| {
+                        started.saturating_duration_since(last) > Duration::from_secs(4)
+                    })
+                    .unwrap_or(false);
+                last_poll_started = Some(started);
                 let snapshot = monitor.snapshot();
                 latest_usage = snapshot.usage_percent;
                 update_shared_ram_summary(&snapshot);
-                let alert = evaluate_threshold(
+                let alert = alert_tracker.observe(
                     snapshot.usage_percent,
                     config.warning_threshold_percent,
                     config.critical_threshold_percent,
+                    poll_stalled,
+                    Instant::now(),
                 );
                 let candidate = snapshot
                     .top_processes
@@ -151,6 +165,7 @@ pub fn run(config: Config, monitor: &mut Monitor, keep_console: bool) -> Result<
                     .map(|process| SafeProcessCandidate {
                         pid: process.pid,
                         name: process.name.clone(),
+                        start_time: process.start_time,
                         memory_mb: process.memory_mb,
                     });
                 set_latest_safe_process(candidate.clone())?;
@@ -160,22 +175,9 @@ pub fn run(config: Config, monitor: &mut Monitor, keep_console: bool) -> Result<
                     print_snapshot(&snapshot, &config);
                 }
 
-                if alert != AlertLevel::Normal
-                    && last_notification
-                        .map(|last: Instant| last.elapsed() >= Duration::from_secs(60))
-                        .unwrap_or(true)
-                {
-                    let process_text = candidate
-                        .as_ref()
-                        .map(|process| {
-                            format!(
-                                "Top safe process: {} (PID {}, {:.1} MB)",
-                                process.name, process.pid, process.memory_mb
-                            )
-                        })
-                        .unwrap_or_else(|| "No safe process found in the top five.".to_owned());
-                    let body = format!("RAM usage: {:.1}%. {process_text}", snapshot.usage_percent);
-                    tray.show_alert(alert, &body)?;
+                if let Some(alert) = alert {
+                    let body = notification_body(candidate.as_ref());
+                    tray.show_alert(alert, snapshot.usage_percent, &body)?;
                     set_latest_warning_process(candidate)?;
                     if console_visible {
                         let level = match alert {
@@ -185,7 +187,6 @@ pub fn run(config: Config, monitor: &mut Monitor, keep_console: bool) -> Result<
                         };
                         eprintln!("[ALERT][{level}] {body}");
                     }
-                    last_notification = Some(Instant::now());
                 }
 
                 next_poll = started + poll_interval;
@@ -297,6 +298,23 @@ fn latest_safe_process() -> Result<Option<SafeProcessCandidate>, String> {
         .map_err(|_| "Could not read the latest safe-process alert.".to_owned())
 }
 
+fn notification_body(candidate: Option<&SafeProcessCandidate>) -> String {
+    let Some(process) = candidate else {
+        return "System memory is very high. Click here to review safe recovery options."
+            .to_owned();
+    };
+
+    let memory = if process.memory_mb >= 1024.0 {
+        format!("{:.1} GB", process.memory_mb / 1024.0)
+    } else {
+        format!("{:.0} MB", process.memory_mb)
+    };
+    format!(
+        "{} is using about {memory}. Click here if you want to safely trim its memory.",
+        process.name
+    )
+}
+
 fn set_latest_safe_process(candidate: Option<SafeProcessCandidate>) -> Result<(), String> {
     let mut latest = LATEST_SAFE_PROCESS
         .lock()
@@ -363,7 +381,11 @@ fn request_safe_process_trim(candidate: Option<SafeProcessCandidate>) -> Result<
         return Ok(());
     }
 
-    match crate::actions::trim_process_memory_if_matches(candidate.pid, &candidate.name) {
+    match crate::actions::trim_process_memory_if_matches(
+        candidate.pid,
+        &candidate.name,
+        candidate.start_time,
+    ) {
         Ok(()) => {
             let result = format!(
                 "Windows accepted the working-set trim request for {} (PID {}). The app was not closed.",
@@ -464,7 +486,12 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> isize {
     let result = catch_unwind(AssertUnwindSafe(|| unsafe {
-        if message == TRAY_CALLBACK_MESSAGE {
+        if message == TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed) {
+            if restore_tray_icon(hwnd).is_err() {
+                set_menu_error();
+            }
+            return 0;
+        } else if message == TRAY_CALLBACK_MESSAGE {
             if is_balloon_user_click(lparam) {
                 let result = latest_warning_process().and_then(|candidate| {
                     let candidate = match candidate {
@@ -522,6 +549,16 @@ struct Tray {
 
 impl Tray {
     fn new() -> Result<Self, String> {
+        let taskbar_created_message =
+            unsafe { RegisterWindowMessageW(wide_string("TaskbarCreated").as_ptr()) };
+        if taskbar_created_message == 0 {
+            return Err(format!(
+                "Could not register the TaskbarCreated message: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        TASKBAR_CREATED_MESSAGE.store(taskbar_created_message, Ordering::Relaxed);
+
         let instance = unsafe { GetModuleHandleW(null()) };
         if instance.is_null() {
             return Err(format!(
@@ -588,6 +625,10 @@ impl Tray {
         data.uCallbackMessage = TRAY_CALLBACK_MESSAGE;
         data.hIcon = icon;
         fill_wide_buffer(&mut data.szTip, "CrashGuardian - Starting");
+        *CURRENT_TOOLTIP
+            .lock()
+            .map_err(|_| "Could not save the tray tooltip.".to_owned())? =
+            "CrashGuardian - Starting".to_owned();
 
         if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
             return Err(format!(
@@ -666,23 +707,26 @@ impl Tray {
                 std::io::Error::last_os_error()
             ));
         }
+        *CURRENT_TOOLTIP
+            .lock()
+            .map_err(|_| "Could not save the tray tooltip.".to_owned())? = text;
         Ok(())
     }
 
-    fn show_alert(&self, alert: AlertLevel, body: &str) -> Result<(), String> {
+    fn show_alert(&self, alert: AlertLevel, usage_percent: f32, body: &str) -> Result<(), String> {
         let mut data = notification_data(self.hwnd);
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = match alert {
-            AlertLevel::Warning => NIIF_WARNING,
-            AlertLevel::Critical => NIIF_ERROR,
+            AlertLevel::Warning => NIIF_INFO | NIIF_NOSOUND,
+            AlertLevel::Critical => NIIF_WARNING | NIIF_NOSOUND,
             AlertLevel::Normal => return Ok(()),
         };
         let title = match alert {
-            AlertLevel::Warning => "CrashGuardian RAM warning",
-            AlertLevel::Critical => "CrashGuardian critical RAM alert",
+            AlertLevel::Warning => format!("System memory is very high ({usage_percent:.0}%)"),
+            AlertLevel::Critical => format!("System may lag or freeze ({usage_percent:.0}%)"),
             AlertLevel::Normal => unreachable!(),
         };
-        fill_wide_buffer(&mut data.szInfoTitle, title);
+        fill_wide_buffer(&mut data.szInfoTitle, &title);
         fill_wide_buffer(&mut data.szInfo, body);
 
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
@@ -728,6 +772,41 @@ impl Tray {
     }
 }
 
+fn restore_tray_icon(hwnd: HWND) -> Result<(), String> {
+    let tooltip = CURRENT_TOOLTIP
+        .lock()
+        .map_err(|_| "Could not read the tray tooltip for recovery.".to_owned())?
+        .clone();
+    let icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    if icon.is_null() {
+        return Err(format!(
+            "Could not reload the tray icon: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let mut data = notification_data(hwnd);
+    data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    data.uCallbackMessage = TRAY_CALLBACK_MESSAGE;
+    data.hIcon = icon;
+    fill_wide_buffer(&mut data.szTip, &tooltip);
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
+        return Err(format!(
+            "Could not restore CrashGuardian to the system tray: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) } == 0 {
+        return Err(format!(
+            "Could not restore the tray callback version: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 impl Drop for Tray {
     fn drop(&mut self) {
         let _ = self.shutdown();
@@ -758,5 +837,21 @@ mod tests {
     fn recognizes_version_four_packed_right_click_event() {
         let packed = ((ICON_ID as usize) << 16) | WM_RBUTTONUP as usize;
         assert!(callback_event_matches(packed as LPARAM, WM_RBUTTONUP));
+    }
+
+    #[test]
+    fn notification_text_uses_plain_language_without_pid() {
+        let candidate = SafeProcessCandidate {
+            pid: 1234,
+            name: "Browser.exe".to_owned(),
+            start_time: 42,
+            memory_mb: 1433.6,
+        };
+        let body = notification_body(Some(&candidate));
+
+        assert!(body.contains("Browser.exe is using about 1.4 GB"));
+        assert!(body.contains("safely trim its memory"));
+        assert!(!body.contains("PID"));
+        assert!(!body.contains("1234"));
     }
 }

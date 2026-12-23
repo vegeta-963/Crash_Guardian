@@ -9,11 +9,11 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, QueryFullProcessImageNameW,
-    SetProcessWorkingSetSize,
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    QueryFullProcessImageNameW, SetProcessWorkingSetSize,
 };
 
 pub fn status() -> &'static str {
@@ -22,18 +22,29 @@ pub fn status() -> &'static str {
 
 pub fn trim_process_memory(pid: u32) -> Result<(), String> {
     let config = Config::load();
-    trim_process_memory_with_whitelist(pid, &config.protected_processes, None, true)
+    trim_process_memory_with_whitelist(pid, &config.protected_processes, None, None, true)
 }
 
-pub fn trim_process_memory_if_matches(pid: u32, expected_name: &str) -> Result<(), String> {
+pub fn trim_process_memory_if_matches(
+    pid: u32,
+    expected_name: &str,
+    expected_start_time: u64,
+) -> Result<(), String> {
     let config = Config::load();
-    trim_process_memory_with_whitelist(pid, &config.protected_processes, Some(expected_name), false)
+    trim_process_memory_with_whitelist(
+        pid,
+        &config.protected_processes,
+        Some(expected_name),
+        Some(expected_start_time),
+        false,
+    )
 }
 
 fn trim_process_memory_with_whitelist(
     pid: u32,
     whitelist: &[String],
     expected_name: Option<&str>,
+    expected_start_time: Option<u64>,
     require_console_approval: bool,
 ) -> Result<(), String> {
     #[cfg(windows)]
@@ -53,6 +64,15 @@ fn trim_process_memory_with_whitelist(
             if !name.eq_ignore_ascii_case(expected_name) {
                 return Err(format!(
                     "Refusing to trim PID {pid}: expected {expected_name}, but it now belongs to {name}"
+                ));
+            }
+        }
+
+        if let Some(expected_start_time) = expected_start_time {
+            let actual_start_time = process_start_time_from_handle(handle.0)?;
+            if actual_start_time != expected_start_time {
+                return Err(format!(
+                    "Refusing to trim PID {pid}: the process has changed since it was listed"
                 ));
             }
         }
@@ -87,9 +107,44 @@ fn trim_process_memory_with_whitelist(
 
     #[cfg(not(windows))]
     {
-        let _ = (pid, whitelist, expected_name, require_console_approval);
+        let _ = (
+            pid,
+            whitelist,
+            expected_name,
+            expected_start_time,
+            require_console_approval,
+        );
         Err("Process memory trimming is only supported on Windows".to_owned())
     }
+}
+
+#[cfg(windows)]
+fn process_start_time_from_handle(handle: HANDLE) -> Result<u64, String> {
+    let mut creation_time = FILETIME::default();
+    let mut exit_time = FILETIME::default();
+    let mut kernel_time = FILETIME::default();
+    let mut user_time = FILETIME::default();
+    let succeeded = unsafe {
+        GetProcessTimes(
+            handle,
+            &mut creation_time,
+            &mut exit_time,
+            &mut kernel_time,
+            &mut user_time,
+        )
+    } != 0;
+    if !succeeded {
+        return Err(format!(
+            "Could not query process creation time: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let ticks =
+        (u64::from(creation_time.dwHighDateTime) << 32) | u64::from(creation_time.dwLowDateTime);
+    (ticks / 10_000_000)
+        .checked_sub(11_644_473_600)
+        .ok_or_else(|| "Process creation time predates the Unix epoch".to_owned())
 }
 
 #[cfg(windows)]

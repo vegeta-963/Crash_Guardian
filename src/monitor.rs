@@ -1,9 +1,10 @@
-use sysinfo::System;
+use sysinfo::{ProcessesToUpdate, System};
 
 #[derive(Debug, Clone)]
 pub struct ProcessMemory {
     pub pid: u32,
     pub name: String,
+    pub start_time: u64,
     pub memory_mb: f64,
 }
 
@@ -22,12 +23,13 @@ pub struct Monitor {
 impl Monitor {
     pub fn new() -> Self {
         Self {
-            system: System::new_all(),
+            system: System::new(),
         }
     }
 
     pub fn snapshot(&mut self) -> MemorySnapshot {
-        self.system.refresh_all();
+        self.system.refresh_memory();
+        self.system.refresh_processes(ProcessesToUpdate::All, true);
 
         let total_mb = bytes_to_mb(self.system.total_memory());
         let used_mb = bytes_to_mb(self.system.used_memory());
@@ -44,6 +46,7 @@ impl Monitor {
             .map(|(pid, process)| ProcessMemory {
                 pid: pid.as_u32(),
                 name: process.name().to_string_lossy().into_owned(),
+                start_time: process.start_time(),
                 memory_mb: bytes_to_mb(process.memory()),
             })
             .collect();
