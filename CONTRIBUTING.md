@@ -33,4 +33,7 @@ cargo test
 cargo build --release
 ```
 
+6. **Hybrid Available-RAM Thresholds (MB/GB + %):** Combine percentage checks with remaining free memory (e.g., `< 1 GB` warning / `< 500 MB` critical) so alerts behave accurately across 8 GB, 16 GB, and 32 GB machines alike.
+7. **Disk Thrashing & Runaway CPU Signals:** Detect sustained 100% CPU runaway apps and heavy paging/disk saturation alongside RAM pressure for more accurate freeze warnings and post-freeze explanations (explicitly excluding internet checks and kernel-level temperature drivers).
+
 Keep changes focused, add tests for behavior changes, and describe user-visible effects and verification results in your pull request.
