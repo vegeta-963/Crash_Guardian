@@ -1,88 +1,36 @@
 # CrashGuardian
 
-CrashGuardian is an open-source, ultra-lightweight Windows utility intended to
-prevent freezes and RAM exhaustion crashes.
+CrashGuardian is an open-source, ultra-lightweight (~709 KB) Windows RAM and process monitor written in Rust, designed to help prevent system freezes and memory exhaustion crashes without ever killing your apps.
 
-## CrashGuardian v1.0
+## Features (v1.0.0)
 
-The current prototype:
-
-- Polls physical memory every 2 seconds
-- Reports total RAM, used RAM, and usage percentage
-- Lists the five processes using the most RAM
-- Marks protected process names based on a case-insensitive whitelist
-- Always protects critical Windows processes, even if a custom list omits them
-- Adds a tray icon with a RAM tooltip, disabled current-RAM summary, Pause/
-  Resume, and Exit menu
-- Shows native Windows balloon alerts at configured thresholds, limited to one
-  per minute
-- Lets you click an alert or choose **Trim Top Safe Process...** from the tray
-  menu, then confirm the working-set trim in a native Yes/No dialog
-- Hides a private console in tray mode; shared CMD/PowerShell consoles remain
-  visible
-- Offers a manually confirmed working-set trim for one explicitly selected PID
-- Never terminates a process
+- **Silent System Tray Launch:** Double-clicking `crash_guardian.exe` starts directly in the Windows system tray with no console window and a built-in single-instance guard.
+- **Live RAM Monitoring:** Polls physical memory every 2 seconds, tracks the top 5 memory-consuming processes, and displays live usage in the tray tooltip and menu (`Pause` / `Resume` / `Exit`).
+- **Native Alerts (Rate-Limited):** Sends Windows tray notifications when configured RAM thresholds are crossed (limited to one alert per minute).
+- **One-Click Safe Trimming (`Verify -> Approve -> Execute`):** Click a RAM warning notification or choose **Trim Top Safe Process...** from the tray menu to open a native Yes/No dialog. Before acting, CrashGuardian revalidates the PID, process name, and protection status, then requests a safe working-set trim (`SetProcessWorkingSetSize`).
+- **Protected by Default:** Uses a case-insensitive whitelist and always protects critical Windows system processes (such as `explorer.exe`, `System`, `svchost.exe`, `MsMpEng.exe`, and `Memory Compression`) even if omitted from custom config.
+- **Zero Process-Kill APIs:** Never terminates or force-closes any process.
 
 ## Philosophy
 
-- **Ultra-low footprint:** The Rust implementation is intended to stay below
-  15 MB of RAM and avoids heavy runtimes.
-- **Safety first:** Future process actions will follow
-  Verify -> Approve -> Execute.
-- **Soft recovery before kills:** Working-set trimming and process suspension
-  will be considered before termination.
-- **Protected by default:** Windows and user processes in the whitelist must
-  remain protected.
+- **Ultra-low footprint:** Native Rust binary with Win32 APIs (`windows-sys`)—no Electron, WebView, or heavy runtime.
+- **Human-in-the-loop safety:** Every memory action follows **Verify -> Approve -> Execute**.
+- **Soft recovery only:** Working-set trimming frees unused RAM safely without risking unsaved work.
 
-## Building and running
+## Download & Usage
 
-Download `crash_guardian.exe` from the project's GitHub Releases page and place
-it in a folder of your choice. To customize thresholds or the protected-process
-list, optionally place a `config.toml` beside the executable; otherwise,
-CrashGuardian uses the bundled example configuration or safe built-in defaults.
+### For Windows Users
+1. Download `crash_guardian.exe` from the [GitHub Releases](https://github.com/vegeta-963/Crash_Guardian/releases) page and place it in any folder.
+2. Double-click `crash_guardian.exe` to run it silently in the system tray.
+3. When a RAM warning appears, click the notification (or right-click the tray icon -> **Trim Top Safe Process...**) and choose **Yes** to trim or **No** to cancel.
 
-The release executable is unsigned, so Windows SmartScreen may show a warning
-when you first run it. Only run binaries obtained from the project's official
-GitHub Releases.
+> **Note:** The release binary is currently unsigned, so Windows SmartScreen may show a warning on first launch. Verify the SHA-256 hash listed on the Release page or build directly from source.
 
-```powershell
+### Configuration (Optional)
+Place a `config.toml` file beside `crash_guardian.exe` to customize thresholds or add protected processes (see `config.example.toml`). If no config file is found, CrashGuardian automatically uses safe built-in defaults.
+
+### CLI Modes & Building from Source
+```bash
 cargo check
-cargo build
-cargo run
-```
-
-Run `crash_guardian.exe --console` to keep monitor output visible while the tray
-icon remains available. Click a RAM alert or select **Trim Top Safe Process...**
-from the tray menu, then choose **Yes** to request a working-set trim or **No**
-to cancel. CrashGuardian verifies the process again before acting and never
-closes it. Run `crash_guardian.exe --test-trim <PID>` to use the interactive
-CLI test path.
-
-CrashGuardian first loads `config.toml`, then `config.example.toml`, and finally
-uses safe built-in defaults if neither file is present.
-
-The CLI test displays the target name, rejects protected processes, and asks
-you to type `TRIM` before requesting a working-set trim. The PID remains bound
-to the inspected process handle while awaiting approval. No process-killing
-operation is implemented.
-
-To trigger a native alert during testing, copy `config.example.toml` to
-`config.toml` and temporarily set the warning threshold below current RAM usage.
-Restore the threshold afterward. Native alerts are rate-limited to one per
-minute.
-
-## Architecture
-
-- `main.rs`: entry point and CLI mode selection
-- `config.rs`: configuration loading and validation
-- `monitor.rs`: system memory and process sampling
-- `safety.rs`: whitelist matching and threshold evaluation
-- `actions.rs`: protected, explicitly approved working-set trim only
-- `tray.rs`: Windows tray icon, menu, and native balloon alerts
-
-## Roadmap
-
-1. CLI monitor, tray icon, and native alerts (current)
-2. `EmptyWorkingSet` prototype and testing
-3. Human-approved process recommendations
-4. Optional suspend/kill actions with strict protections
+cargo test
+cargo build --release
