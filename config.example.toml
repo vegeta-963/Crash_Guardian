@@ -1,0 +1,17 @@
+warning_threshold_percent = 80.0
+critical_threshold_percent = 92.0
+poll_interval_ms = 2000
+
+protected_processes = [
+    "explorer.exe",
+    "dwm.exe",
+    "csrss.exe",
+    "Code.exe",
+    "Memory Compression",
+    "MsMpEng.exe",
+    "System",
+    "svchost.exe",
+    "wininit.exe",
+    "lsass.exe",
+    "services.exe",
+]

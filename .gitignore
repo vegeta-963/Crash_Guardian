@@ -1,0 +1,14 @@
+target/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.sln
+*.suo
+*.user
+
+# Local configuration and logs
+config.toml
+*.log
+logs/
+crashguardian.log
